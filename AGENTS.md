@@ -13,8 +13,8 @@ JSON record to a Kafka topic. It is a teaching example, not a production service
 
 | Path | What to look at |
 |---|---|
-| `dags/file_to_kafka.py` | The DAG: `list_new_files` -> `produce_file` (dynamic task mapping, one task per file) |
-| `dags/incrementals.py` | `iter_records`: pure parsing, no Airflow imports |
+| `dags/file_to_kafka.py` | The DAG: `list_new_files` -> `produce_source` (dynamic task mapping, one task per folder, files in order) |
+| `dags/incrementals.py` | `iter_records`, `oldest_first`: pure parsing and file ordering, no Airflow imports |
 | `Dockerfile` | `apache/airflow:3.0.0` plus the Kafka provider |
 | `docker-compose.yaml` | Single-container `standalone` Airflow, mounts `./dags` and `./input` (read-only) |
 | `.env.example` | Template for the gitignored `.env` (Kafka connection as one-line JSON) |
@@ -41,8 +41,9 @@ committed). Do not try to run it against a cluster you were not given.
 
 1. **Correctness of parsing** (`incrementals.py`): field-count checks, CRLF handling, blank
    lines, keys built from `KEY_COLUMNS`, values kept as strings on purpose.
-2. **Delivery semantics** (`produce_file`): flush and ack handling, `BufferError`
-   backpressure, ledger written only after a clean flush.
+2. **Delivery semantics** (`produce_source`): flush and ack handling, `BufferError`
+   backpressure, ledger written only after a clean flush, files produced oldest first
+   with a failure stopping the newer files behind it.
 3. **Airflow 3 API usage**: imports from `airflow.sdk`, dynamic task mapping, XCom size of
    the `list_new_files` return value.
 4. **Packaging**: pinning and reproducibility in the `Dockerfile`.

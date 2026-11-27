@@ -2,8 +2,41 @@
 import gzip
 import json
 import logging
+import os
+import re
+from datetime import datetime
 
 log = logging.getLogger(__name__)
+
+# File names end in MMDDYYHHMMSS before the extensions, e.g. CAinvinc102826095008.dat.gz
+_NAME_STAMP = re.compile(r"(\d{12})(?:\.[A-Za-z0-9]+)*$")
+
+
+def file_timestamp(path):
+    """Timestamp embedded in the file name, or None if the name does not carry one."""
+    match = _NAME_STAMP.search(os.path.basename(path))
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%m%d%y%H%M%S")
+    except ValueError:
+        return None
+
+
+def oldest_first(paths):
+    """Return (ordered, unordered): paths sorted by file-name timestamp, and those without one.
+
+    A plain name sort is not enough: MMDDYY does not sort across a year end, and the prefix
+    case varies (Cainvinc / CAinvinc). Ties fall back to the lower-cased name.
+    """
+    stamped, unordered = [], []
+    for path in paths:
+        stamp = file_timestamp(path)
+        if stamp is None:
+            unordered.append(path)
+        else:
+            stamped.append((stamp, os.path.basename(path).lower(), path))
+    return [path for _, _, path in sorted(stamped)], sorted(unordered)
 
 
 def iter_records(path, columns, key_columns, source_name):

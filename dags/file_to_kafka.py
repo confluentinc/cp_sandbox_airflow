@@ -9,7 +9,7 @@ from airflow.models import Variable
 from airflow.sdk import get_current_context
 from airflow.providers.apache.kafka.hooks.produce import KafkaProducerHook
 
-from incrementals import iter_records
+from incrementals import iter_records, oldest_first
 
 log = logging.getLogger(__name__)
 
@@ -42,22 +42,32 @@ def _ledger_key(path):
 def file_to_kafka():
     @task
     def list_new_files():
-        """Files not yet in the processed ledger. The input mount may be read-only, so we never move files."""
+        """Per source, files not yet in the processed ledger, oldest first by file-name timestamp.
+
+        The input mount may be read-only, so we never move files.
+        """
+        # Optional throttle for manual runs: trigger with conf {"max_files": 1} (per source)
+        conf = get_current_context()["dag_run"].conf or {}
+        max_files = int(conf["max_files"]) if conf.get("max_files") else None
         pending = []
         for src in SOURCES:
-            for path in sorted(glob.glob(os.path.join(src["dir"], "*.dat.gz"))):
-                if Variable.get(_ledger_key(path), default_var=None) is None:
-                    pending.append({"path": path, "topic": src["topic"], "source": src["name"]})
-        # Optional throttle for manual runs: trigger with conf {"max_files": 1}
-        conf = get_current_context()["dag_run"].conf or {}
-        if conf.get("max_files"):
-            pending = pending[: int(conf["max_files"])]
-        log.info("%d new file(s)", len(pending))
+            new = [path for path in glob.glob(os.path.join(src["dir"], "*.dat.gz"))
+                   if Variable.get(_ledger_key(path), default_var=None) is None]
+            paths, unordered = oldest_first(new)
+            for path in unordered:
+                log.warning("Skip %s: no MMDDYYHHMMSS timestamp in the file name", path)
+            if paths:
+                pending.append({"paths": paths[:max_files], "topic": src["topic"], "source": src["name"]})
+            log.info("%s: %d new file(s)", src["name"], len(paths))
         return pending
 
     @task
-    def produce_file(item):
-        """Produce every line of one file, wait for broker acks, then record the file as processed."""
+    def produce_source(item):
+        """Produce one source's files strictly one after another, oldest first.
+
+        Each file is fully acknowledged and recorded before the next one starts. A failure
+        stops the source, so a newer file is never applied ahead of an older one.
+        """
         producer = KafkaProducerHook(kafka_config_id=KAFKA_CONN_ID).get_producer()
         errors = []
 
@@ -65,25 +75,31 @@ def file_to_kafka():
             if err is not None:
                 errors.append(str(err))
 
-        sent = 0
-        for key, value, _ in iter_records(item["path"], COLUMNS, KEY_COLUMNS, item["source"]):
-            while True:
-                try:
-                    producer.produce(item["topic"], key=key, value=value, on_delivery=on_delivery)
-                    break
-                except BufferError:
-                    producer.poll(1)
-            producer.poll(0)
-            sent += 1
-        remaining = producer.flush(60)
-        if remaining or errors:
-            raise RuntimeError(f"{item['path']}: {remaining} undelivered, errors={errors[:3]}")
-        # At-least-once: a failure above means the file is retried and may re-send records.
-        Variable.set(_ledger_key(item["path"]), datetime.utcnow().isoformat())
-        log.info("Produced %d record(s) from %s to %s", sent, item["path"], item["topic"])
-        return sent
+        total = 0
+        for path in item["paths"]:
+            # A retry gets the same list again; skip what an earlier attempt already finished.
+            if Variable.get(_ledger_key(path), default_var=None) is not None:
+                continue
+            sent = 0
+            for key, value, _ in iter_records(path, COLUMNS, KEY_COLUMNS, item["source"]):
+                while True:
+                    try:
+                        producer.produce(item["topic"], key=key, value=value, on_delivery=on_delivery)
+                        break
+                    except BufferError:
+                        producer.poll(1)
+                producer.poll(0)
+                sent += 1
+            remaining = producer.flush(60)
+            if remaining or errors:
+                raise RuntimeError(f"{path}: {remaining} undelivered, errors={errors[:3]}")
+            # At-least-once: a failure above means the file is retried and may re-send records.
+            Variable.set(_ledger_key(path), datetime.utcnow().isoformat())
+            log.info("Produced %d record(s) from %s to %s", sent, path, item["topic"])
+            total += sent
+        return total
 
-    produce_file.expand(item=list_new_files())
+    produce_source.expand(item=list_new_files())
 
 
 file_to_kafka()
