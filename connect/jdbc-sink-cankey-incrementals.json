@@ -1,0 +1,21 @@
+{
+  "connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+  "tasks.max": "1",
+  "topics": "cankey-incrementals",
+  "connection.url": "jdbc:sqlserver://sqlserver:1433;databaseName=incrementals;encrypt=true;trustServerCertificate=true",
+  "connection.user": "sa",
+  "connection.password": "${env:MSSQL_SA_PASSWORD}",
+  "table.name.format": "cankey_incrementals",
+  "insert.mode": "upsert",
+  "pk.mode": "record_key",
+  "pk.fields": "record_key",
+  "delete.enabled": "false",
+  "auto.create": "false",
+  "auto.evolve": "false",
+  "errors.tolerance": "all",
+  "errors.deadletterqueue.topic.name": "dlq-cankey-incrementals",
+  "errors.deadletterqueue.topic.replication.factor": "3",
+  "errors.deadletterqueue.context.headers.enable": "true",
+  "errors.log.enable": "true",
+  "errors.log.include.messages": "true"
+}

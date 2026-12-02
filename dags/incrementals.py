@@ -39,11 +39,22 @@ def oldest_first(paths):
     return [path for _, _, path in sorted(stamped)], sorted(unordered)
 
 
+def value_schema(columns):
+    """Kafka Connect JSON schema for a record value: every column a string, line_no an int32."""
+    fields = [{"field": name, "type": "string", "optional": False}
+              for name in [*columns, "source", "source_file"]]
+    fields.append({"field": "line_no", "type": "int32", "optional": False})
+    return {"type": "struct", "name": "incrementals.Record", "optional": False, "fields": fields}
+
+
 def iter_records(path, columns, key_columns, source_name):
     """Yield (key, json_value, line_no) for each well-formed line; skip and log malformed ones.
 
     All values stay strings so leading zeros (e.g. "0895") and decimals are preserved exactly.
+    The value is wrapped as {"schema": ..., "payload": row} so Kafka Connect sinks (JsonConverter
+    with schemas.enable=true) know the field types without a Schema Registry.
     """
+    schema = value_schema(columns)
     with gzip.open(path, "rt", encoding="utf-8", newline="") as fh:
         for line_no, line in enumerate(fh, start=1):
             line = line.rstrip("\r\n")
@@ -58,4 +69,4 @@ def iter_records(path, columns, key_columns, source_name):
             key = "|".join(row[c] for c in key_columns)
             value = {**row, "source": source_name,
                      "source_file": path.rsplit("/", 1)[-1], "line_no": line_no}
-            yield key, json.dumps(value, separators=(",", ":")), line_no
+            yield key, json.dumps({"schema": schema, "payload": value}, separators=(",", ":")), line_no

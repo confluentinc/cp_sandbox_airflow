@@ -56,6 +56,10 @@ Once the data is in a topic, any number of consumers can use it independently.
 | `docker-compose.yaml` | Single-container Airflow for a quick demo, UI on port 8080, mounts `./dags` and `./input` |
 | `docker-compose.override.example.yml` | Optional template for mapping broker host names (copy to `docker-compose.override.yml`) |
 | `.env.example` | Template for the gitignored `.env` |
+| `connect/Dockerfile` | Kafka Connect worker image with the JDBC connector (optional SQL Server sink) |
+| `connect/jdbc-sink-*.json` | One JDBC sink connector config per topic |
+| `connect/sink.properties.example` | Template for the gitignored `connect/sink.properties` (bootstrap server, SQL Server password) |
+| `sql/create_tables.sql` | Target database and tables for the sink |
 
 ## Prerequisites
 
@@ -244,12 +248,19 @@ A file that arrives late with an older timestamp than files already processed is
 produced, after them. If the source system can do that, consumers should compare a
 timestamp or version in the data before applying an update.
 
-Record shape (values stay strings, so leading zeros are preserved):
+Record shape (values stay strings, so leading zeros are preserved). The row is in
+`payload`; `schema` describes its fields in Kafka Connect's JSON format, so sink connectors
+know the column types without a Schema Registry:
 
 ```json
-{"c1":"002","c2":"HO1304110","c3":"0264","c4":"22","c5":"13","c6":"27.30",
- "source":"cankey","source_file":"CAinvinc102826095008.dat.gz","line_no":3}
+{"schema":{"type":"struct","name":"incrementals.Record","optional":false,
+           "fields":[{"field":"c1","type":"string","optional":false}, "...",
+                     {"field":"line_no","type":"int32","optional":false}]},
+ "payload":{"c1":"002","c2":"HO1304110","c3":"0264","c4":"22","c5":"13","c6":"27.30",
+            "source":"cankey","source_file":"CAinvinc102826095008.dat.gz","line_no":3}}
 ```
+
+The record key is a plain string, the key columns joined with `|` (`002|HO1304110`).
 
 ## Viewing the records
 
@@ -276,12 +287,150 @@ counts of the input files.
   idempotent mode or a transactional producer, and idempotent consumers.
 - **The ledger is an Airflow Variable.** That is simple for a demo. At scale, use a table
   or object-store marker.
-- **Schemas.** This example sends plain JSON. With Schema Registry you can enforce a schema
-  and compatibility rules (Avro, Protobuf or JSON Schema) so consumers get a contract.
+- **Schemas.** This example sends JSON with the schema embedded in every record, which is
+  simple but repeats the schema each time. With Schema Registry you can store the schema
+  once and enforce compatibility rules (Avro, Protobuf or JSON Schema).
 - **Topic settings.** Choose partitions, replication factor, `min.insync.replicas` and
   retention for your workload rather than copying the demo values.
 - **Testing.** On Airflow 3.0.0, `airflow dags test` fails on the mapped task with
   `unexpected expand_input`. Use real runs instead.
+
+## SQL Server sink
+
+An optional second half of the pipeline: a Kafka Connect JDBC sink connector per topic
+writes the records into SQL Server tables. It runs as two extra containers, a Connect
+worker and a SQL Server Developer edition instance, started only with the `sink` profile.
+
+```
+ input/*.dat.gz
+       |
+       v
+ Airflow DAG file_to_kafka            each line -> key "c1|c2", value {"schema":..,"payload":..}
+       |
+       v
+ Confluent Platform (Kafka)
+   topic key-incrementals             topic cankey-incrementals
+       |                                    |
+       v                                    v
+ Kafka Connect worker  (container "connect", REST API on localhost:8083)
+   connector                          connector
+   jdbc-sink-key-incrementals         jdbc-sink-cankey-incrementals
+       |                                    |
+       |  1. read the record: key as a string, value as JSON with its schema
+       |  2. upsert one row, primary key record_key = the Kafka key
+       |                                    |
+       |-- record cannot be read, or        |-- same
+       |   SQL Server rejects it            |
+       |        |                           |        |
+       |        v                           |        v
+       |   topic dlq-key-incrementals       |   topic dlq-cankey-incrementals
+       |   (error reason in the headers; the connector keeps running)
+       v                                    v
+ SQL Server  (container "sqlserver", database incrementals)
+   table dbo.key_incrementals         table dbo.cankey_incrementals
+```
+
+What upsert does with repeated keys. Three records arrive for two keys, and the table ends
+up with one row per key holding the latest values:
+
+```
+ topic (oldest -> newest)                        table after the sink has caught up
+
+   key 002|HO1304110   c6 = 27.30                  record_key      c6
+   key 002|HY1100277C  c6 = 169.33      ----->     002|HO1304110   31.75
+   key 002|HO1304110   c6 = 31.75                  002|HY1100277C  169.33
+```
+
+Replaying the topic, restarting the connector or re-sending a file runs the same upserts
+again and leaves the same rows, never extra ones.
+
+How the connectors are set up (`connect/jdbc-sink-*.json`):
+
+- **Upsert on the record key.** `insert.mode=upsert` with `pk.mode=record_key` writes the
+  Kafka key into the primary-key column `record_key`. A replayed or repeated record updates
+  its row instead of adding one, which is what makes at-least-once delivery safe here.
+- **Explicit tables.** `auto.create` and `auto.evolve` are off; the tables come from
+  `sql/create_tables.sql`. If you rename columns with `INCREMENTAL_COLUMNS`, rename them
+  there too.
+- **Deletes are off.** The DAG never produces tombstones (records with a null value), so
+  `delete.enabled=false`. If your topics carry tombstones, set it to `true`; it already
+  has the `pk.mode=record_key` it requires.
+- **Bad records go to a dead letter queue.** With `errors.tolerance=all`, a record that
+  cannot be read (for example JSON without the `schema` part) is written to
+  `dlq-key-incrementals` or `dlq-cankey-incrementals` with the error in its headers, and
+  the connector keeps running. The same happens to a record SQL Server rejects, such as a
+  value longer than its column; the other records in that batch are still written.
+- **No password in the config.** `connection.password` is `${env:MSSQL_SA_PASSWORD}`,
+  resolved inside the worker from `connect/sink.properties` (gitignored). The demo logs in
+  as `sa`; use a dedicated least-privilege login anywhere else.
+
+### Deploy
+
+1. Copy `connect/sink.properties.example` to `connect/sink.properties` and set the
+   bootstrap server and a SQL Server password. If you use `docker-compose.override.yml`
+   for broker host names, add the same `extra_hosts` under a `connect` service.
+
+2. Start the two containers. Starting SQL Server this way accepts the
+   [SQL Server licence terms](https://go.microsoft.com/fwlink/?LinkId=746388)
+   (`ACCEPT_EULA=Y` in `docker-compose.yaml`).
+
+   ```bash
+   docker compose --profile sink up -d --build
+   ```
+
+3. Create the database and tables:
+
+   ```bash
+   docker compose exec sqlserver bash -c \
+     '/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -i /sql/create_tables.sql'
+   ```
+
+4. Create the connectors (repeat the command to apply a changed config):
+
+   ```bash
+   for c in key-incrementals cankey-incrementals; do
+     curl -s -X PUT -H "Content-Type: application/json" \
+       --data @connect/jdbc-sink-$c.json \
+       http://localhost:8083/connectors/jdbc-sink-$c/config
+   done
+   ```
+
+   The worker creates its own topics (`airflow-demo-connect-configs`, `-offsets`,
+   `-status`) and the two dead letter topics on first use.
+
+### Check status
+
+```bash
+curl -s http://localhost:8083/connector-plugins            # JdbcSinkConnector is listed
+curl -s http://localhost:8083/connectors/jdbc-sink-key-incrementals/status
+curl -s http://localhost:8083/connectors/jdbc-sink-cankey-incrementals/status
+curl -s -X POST "http://localhost:8083/connectors/jdbc-sink-key-incrementals/restart?includeTasks=true"
+```
+
+Rows in SQL Server:
+
+```bash
+docker compose exec sqlserver bash -c \
+  '/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -d incrementals -Q "SELECT * FROM dbo.key_incrementals"'
+```
+
+Dead letter queue, with the error reason in the headers:
+
+```bash
+kafka-console-consumer --bootstrap-server <broker:9092> --topic dlq-key-incrementals \
+  --from-beginning --property print.headers=true
+```
+
+### Tear down
+
+```bash
+curl -s -X DELETE http://localhost:8083/connectors/jdbc-sink-key-incrementals
+curl -s -X DELETE http://localhost:8083/connectors/jdbc-sink-cankey-incrementals
+docker compose --profile sink down        # add -v to also delete the SQL Server data
+```
+
+The worker's three topics and the two dead letter topics stay on the cluster; delete them
+with `kafka-topics --delete` if you no longer need them.
 
 ## When to use something other than Airflow
 

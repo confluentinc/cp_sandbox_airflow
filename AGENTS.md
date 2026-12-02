@@ -18,6 +18,8 @@ JSON record to a Kafka topic. It is a teaching example, not a production service
 | `Dockerfile` | `apache/airflow:3.0.0` plus the Kafka provider |
 | `docker-compose.yaml` | Single-container `standalone` Airflow, mounts `./dags` and `./input` (read-only) |
 | `.env.example` | Template for the gitignored `.env` (Kafka connection as one-line JSON) |
+| `connect/` | Optional SQL Server sink: Connect worker `Dockerfile`, one JDBC sink config per topic, `sink.properties.example` |
+| `sql/create_tables.sql` | Target tables for the sink; columns must match `value_schema` in `incrementals.py` |
 | `docker-compose.override.example.yml` | Optional broker host-name mapping |
 
 ## Quick start for a review (no Kafka cluster needed)
@@ -74,7 +76,8 @@ version, placeholder `CHANGELOG.md`.
 - Keep the repo **generic and public-safe**. Never add real broker addresses, hostnames,
   IPs, API keys, customer names or internal links. Use placeholders such as
   `HOST:9092`, `API_KEY`, `bootstrap.example.internal`.
-- Never commit `.env`, `input/` or `docker-compose.override.yml` (all gitignored).
+- Never commit `.env`, `input/`, `docker-compose.override.yml` or `connect/sink.properties`
+  (all gitignored).
 - Keep `incrementals.py` free of Airflow imports so it stays unit-testable.
 - If you change an environment variable or default, update both `README.md` and
   `.env.example`.

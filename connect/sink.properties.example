@@ -1,0 +1,5 @@
+# Copy to connect/sink.properties (gitignored) and fill in. Read by the connect and
+# sqlserver containers as environment variables. No quotes, no spaces around "=".
+CONNECT_BOOTSTRAP_SERVERS=HOST:9092
+# SQL Server needs 8+ characters with upper case, lower case and a digit or symbol.
+MSSQL_SA_PASSWORD=CHANGE_ME

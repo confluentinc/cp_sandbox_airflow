@@ -8,3 +8,8 @@ services:
       - "broker0.example.internal:10.0.0.11"
       - "broker1.example.internal:10.0.0.12"
       - "broker2.example.internal:10.0.0.13"
+  # Only needed with the "sink" profile: the Connect worker needs the same mappings.
+  # connect:
+  #   extra_hosts:
+  #     - "bootstrap.example.internal:10.0.0.10"
+  #     - "broker0.example.internal:10.0.0.11"

@@ -16,5 +16,48 @@ services:
       - ./dags:/opt/airflow/dags
       - ./input:/opt/airflow/input:ro
 
+
+  # Optional SQL Server sink (see "SQL Server sink" in the README). Started only with
+  #   docker compose --profile sink up -d --build
+  # Both services read connect/sink.properties (gitignored; copy from sink.properties.example).
+  connect:
+    profiles: ["sink"]
+    build: ./connect
+    env_file: connect/sink.properties
+    ports:
+      - "127.0.0.1:8083:8083"
+    environment:
+      CONNECT_GROUP_ID: airflow-demo-connect
+      CONNECT_CONFIG_STORAGE_TOPIC: airflow-demo-connect-configs
+      CONNECT_OFFSET_STORAGE_TOPIC: airflow-demo-connect-offsets
+      CONNECT_STATUS_STORAGE_TOPIC: airflow-demo-connect-status
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.storage.StringConverter
+      CONNECT_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_REST_ADVERTISED_HOST_NAME: connect
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
+      # Lets connector configs read secrets as ${env:NAME} instead of holding them.
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+    depends_on:
+      - sqlserver
+
+  sqlserver:
+    profiles: ["sink"]
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    env_file: connect/sink.properties
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+    ports:
+      - "127.0.0.1:1433:1433"
+    volumes:
+      - sqlserver-data:/var/opt/mssql
+      - ./sql:/sql:ro
+
 volumes:
   airflow-home:
+  sqlserver-data:

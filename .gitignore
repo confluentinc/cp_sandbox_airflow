@@ -3,3 +3,4 @@ input/
 .DS_Store
 __pycache__/
 docker-compose.override.yml
+connect/sink.properties
